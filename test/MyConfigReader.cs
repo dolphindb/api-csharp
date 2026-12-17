@@ -15,6 +15,7 @@ namespace dolphindb_config
         public static int PORTDATE2 = 11954;
         public static int PORTDATE3 = 11955;
         public static int PORTDATE4 = 11956;
+        public static int COMPUTENODE = 11956;
         public static string USER = "admin";
         public static string PASSWORD = "123456";
         public static String NODE1_HOST = "192.168.100.4";

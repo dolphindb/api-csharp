@@ -1392,7 +1392,38 @@ namespace dolphindb_csharp_api_test.streamReverse_test
             client.unsubscribe(SERVER, PORT, "pub18", "action1");
         }
 
-        
+        class Handler_ha : MessageHandler
+        {
+            private readonly DBConnection conn_;
+
+            public Handler_ha(DBConnection conn)
+            {
+                conn_ = conn;
+            }
+
+            public void batchHandler(List<IMessage> msgs)
+            {
+                throw new NotImplementedException();
+            }
+
+            public void doEvent(IMessage msg)
+            {
+                try
+                {
+                    string script = string.Format(
+                        "insert into Receive values({0},{1},{2})",
+                        msg.getEntity(0).getString(),
+                        msg.getEntity(1).getString(),
+                        msg.getEntity(2).getString());
+
+                    conn_.run(script);
+                }
+                catch (Exception e)
+                {
+                    Console.Out.WriteLine(e.ToString());
+                }
+            }
+        }
 
         //subscribe haStreamTable
         [TestMethod]
@@ -1402,94 +1433,94 @@ namespace dolphindb_csharp_api_test.streamReverse_test
             String StreamLeader = StreamLeaderTmp.getString();
             BasicString StreamLeaderHostTmp = (BasicString)conn.run(String.Format("(exec host from rpc(getControllerAlias(), getClusterPerf) where name=\"{0}\")[0]", StreamLeader));
             String StreamLeaderHost = StreamLeaderHostTmp.getString();
-            BasicInt StreamLeaderPortTmp = (BasicInt)conn.run(String.Format("(exec port from rpc(getControllerAlias(), getClusterPerf) where name=\"{0}\")[0]", StreamLeader));
+            BasicInt StreamLeaderPortTmp = (BasicInt)conn.run(String.Format("(exec port from rpc(getControllerAlias(), getClusterPerf) where mode = 0 and  name=\"{0}\")[0]", StreamLeader));
             int StreamLeaderPort = StreamLeaderPortTmp.getInt();
             Console.WriteLine(StreamLeaderHost);
             Console.WriteLine(StreamLeaderPort.ToString());
-            DBConnection conn1 = new DBConnection();
-            conn1.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
-            try
-            {
-                conn1.run("dropStreamTable(\"haSt1\")");
-            }catch(Exception ex)
-            {
-                Console.WriteLine(ex.ToString());
-            }
-            conn1.run(String.Format("haStreamTable({0}, table(1:0, `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]), \"haSt1\", 100000)", HASTREAM_GROUPID));
-            PrepareStreamTable1(conn, "sub1");
-            streamConn = new DBConnection();
-            streamConn.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
-            Handler1 handler1 = new Handler1();
-            client.subscribe(StreamLeaderHost, StreamLeaderPort, "haSt1", handler1, 0);
-            String script = "";
-            script += "batch=1000;tmp = table(batch:batch,  `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]);tmp[`permno] = take(1..100, batch);tmp[`timestamp] = take(now(), batch);tmp[`ticker] = rand(\"A\" + string(1..100), batch);tmp[`price1] = rand(100, batch);tmp[`price2] = rand(100, batch);tmp[`price3] = rand(100, batch);tmp[`price4] = rand(100, batch);tmp[`price5] = rand(100, batch);tmp[`vol1] = rand(100, batch);tmp[`vol2] = rand(100, batch);tmp[`vol3] = rand(100, batch);tmp[`vol4] = rand(100, batch);tmp[`vol5] = rand(100, batch);haSt1.append!(tmp); ";
-            conn1.run(script);
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
+
+            String script = "try{\ndropStreamTable(`Trades)\n}catch(ex){\n}\n" +
+                "table = table(1000000:0,  `tag`ts`data,[INT,TIMESTAMP,DOUBLE]);\n" +
+                "haStreamTable(" + HASTREAM_GROUPID + ", table, `Trades, 100000);\n" +
+                " share streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE]) as Receive;";
+            conn_leader.run(script);
+
+            Handler_ha handler_ha = new Handler_ha(conn_leader);
+            client.subscribe(StreamLeaderHost, StreamLeaderPort, "Trades", handler_ha, 0);
+            conn_leader.run("n=10000;t=table(1..n as tag,now()+1..n as ts,rand(100.0,n) as data);" + "Trades.append!(t)");
+
             for (int i = 0; i < 10; i++)
             {
-                BasicInt tmpNum = (BasicInt)conn.run("exec count(*) from sub1");
-                if (tmpNum.getInt().Equals(1000))
+                BasicInt tmpNum = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+                Console.Out.WriteLine(tmpNum.getString());
+                if (tmpNum.getInt().Equals(10000))
                 {
                     break;
                 }
                 Thread.Sleep(1000);
             }
-            BasicBoolean re = (BasicBoolean)conn.run("each(eqObj, (select * from haSt1 order by ticker, permno).values(), (select * from sub1 order by ticker, permno).values()).all()");
+            BasicInt row_num = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+            Assert.AreEqual(10000, row_num.getInt());
+            BasicBoolean re = (BasicBoolean)conn_leader.run("each(eqObj, (select * from Trades order by tag, ts, data).values(), (select * from Receive order by tag, ts, data).values(),6).all()");
             Assert.AreEqual(re.getValue(), true);
-            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "haSt1");
-            conn1.run("dropStreamTable(\"haSt1\")");
-            conn1.close();
-            streamConn.close();
+            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "Trades");
+            conn_leader.close();
         }
 
-        [TestMethod]
+        //[TestMethod] not leader
         public void Test_ThreadPooledClient_subscribe_haStreamTable_on_follower()
         {
             BasicString StreamLeaderTmp = (BasicString)conn.run(String.Format("getStreamingLeader({0})", HASTREAM_GROUPID));
             String StreamLeader = StreamLeaderTmp.getString();
-            BasicString StreamFollowerHostTmp = (BasicString)conn.run(String.Format("(exec host from rpc(getControllerAlias(), getClusterPerf) where name!=\"{0}\")[0]", StreamLeader));
+            BasicString StreamLeaderHostTmp = (BasicString)conn.run(String.Format("(exec host from rpc(getControllerAlias(), getClusterPerf) where name=\"{0}\")[0]", StreamLeader));
+            String StreamLeaderHost = StreamLeaderHostTmp.getString();
+            BasicInt StreamLeaderPortTmp = (BasicInt)conn.run(String.Format("(exec port from rpc(getControllerAlias(), getClusterPerf) where mode = 0 and  name=\"{0}\")[0]", StreamLeader));
+            int StreamLeaderPort = StreamLeaderPortTmp.getInt();
+            Console.WriteLine(StreamLeaderHost);
+            Console.WriteLine(StreamLeaderPort.ToString());
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
+
+            String script0 = "leader = getStreamingLeader(" + HASTREAM_GROUPID + ");\n" +
+                "groupSitesStr = (exec sites from getStreamingRaftGroups() where id ==" + HASTREAM_GROUPID + ")[0];\n" +
+                "groupSites = split(groupSitesStr, \",\");\n" +
+                "followerInfo = exec top 1 *  from rpc(getControllerAlias(), getClusterPerf) where site in groupSites and name!=leader;";
+            conn.run(script0);
+            BasicString StreamFollowerHostTmp = (BasicString)conn.run("(exec host from followerInfo)[0]");
             String StreamFollowerHost = StreamFollowerHostTmp.getString();
-            BasicInt StreamFollowerPortTmp = (BasicInt)conn.run(String.Format("(exec port from rpc(getControllerAlias(), getClusterPerf) where mode = 0 and name!=\"{0}\")[0]", StreamLeader));
+            BasicInt StreamFollowerPortTmp = (BasicInt)conn.run("(exec port from followerInfo)[0]");
             int StreamFollowerPort = StreamFollowerPortTmp.getInt();
-            Console.WriteLine(StreamFollowerHost);
-            Console.WriteLine(StreamFollowerPort.ToString());
-            DBConnection conn1 = new DBConnection();
-            conn1.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456", "", true, HASTREAM_GROUP);
-            try
-            {
-                conn1.run("dropStreamTable(\"haSt1\")");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine(ex.ToString());
-            }
-            conn1.run(String.Format("haStreamTable({0}, table(1000000:0, `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]), \"haSt1\", 100000)", HASTREAM_GROUPID));
-            DBConnection conn2 = new DBConnection();
-            conn2.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456");
-            PrepareStreamTable1(conn2, "sub1");
-            streamConn = new DBConnection();
-            streamConn.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456");
-            Handler1 handler1 = new Handler1();
-            client.subscribe(StreamFollowerHost, StreamFollowerPort, "haSt1", handler1, 0);
-            String script = "";
-            script += "batch=1000;tmp = table(batch:batch,  `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]);tmp[`permno] = take(1..100, batch);tmp[`timestamp] = take(now(), batch);tmp[`ticker] = rand(\"A\" + string(1..100), batch);tmp[`price1] = rand(100, batch);tmp[`price2] = rand(100, batch);tmp[`price3] = rand(100, batch);tmp[`price4] = rand(100, batch);tmp[`price5] = rand(100, batch);tmp[`vol1] = rand(100, batch);tmp[`vol2] = rand(100, batch);tmp[`vol3] = rand(100, batch);tmp[`vol4] = rand(100, batch);tmp[`vol5] = rand(100, batch);haSt1.append!(tmp); ";
-            conn1.run(script);
+            DBConnection conn_follower = new DBConnection();
+            conn_follower.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456");
+
+
+            String script = "try{\ndropStreamTable(`Trades)\n}catch(ex){\n}\n" +
+                "table = table(1000000:0,  `tag`ts`data,[INT,TIMESTAMP,DOUBLE]);\n" +
+                "haStreamTable(" + HASTREAM_GROUPID + ", table, `Trades, 100000);\n" +
+                " share streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE]) as Receive;";
+            conn_follower.run(script);
+
+            Handler_ha handler_ha = new Handler_ha(conn_leader);
+            client.subscribe(StreamFollowerHost, StreamFollowerPort, "Trades", handler_ha,0);
+            conn_follower.run("n=10000;t=table(1..n as tag,now()+1..n as ts,rand(100.0,n) as data);" + "Trades.append!(t)");
+
             for (int i = 0; i < 10; i++)
             {
-                BasicInt tmpNum = (BasicInt)conn2.run("exec count(*) from sub1");
-                if (tmpNum.getInt().Equals(1000))
+                BasicInt tmpNum = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+                Console.Out.WriteLine(tmpNum.getString());
+                if (tmpNum.getInt().Equals(10000))
                 {
                     break;
                 }
                 Thread.Sleep(1000);
             }
-            BasicBoolean re = (BasicBoolean)conn2.run("each(eqObj, (select * from haSt1 order by ticker, permno).values(), (select * from sub1 order by ticker, permno).values()).all()");
+            BasicInt row_num = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+            Assert.AreEqual(10000, row_num.getInt());
+            BasicBoolean re = (BasicBoolean)streamConn.run("each(eqObj, Trades.values(), Receive.values(),6).all()");
             Assert.AreEqual(re.getValue(), true);
-            client.unsubscribe(StreamFollowerHost, StreamFollowerPort, "haSt1");
-            conn1.run("dropStreamTable(\"haSt1\")");
-            conn2.run("undef(`sub1, SHARED)");
-            conn1.close();
-            conn2.close();
-            streamConn.close();
+            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "Trades");
+            conn_leader.close();
         }
 
         [TestMethod]

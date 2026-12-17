@@ -76,6 +76,7 @@ namespace dolphindb_csharp_api_test.cep_test
             conn = new DBConnection();
             conn.connect(SERVER, PORT, "admin", "123456");
             clear_env();
+            Console.Out.WriteLine("1111111111111111111111111111111111");
         }
 
         [TestCleanup]
@@ -794,7 +795,7 @@ namespace dolphindb_csharp_api_test.cep_test
 
         public void subscribePrepare()
         {
-            conn.run("share streamTable(1000000:0, `timestamp`eventType`event`comment1, [TIMESTAMP,STRING,BLOB,STRING]) as inputTable;");
+            conn.run("try{dropStreamTable(`inputTable)}catch(ex){}\n try{undef(`inputTable,SHARED);}catch(ex){} \n share streamTable(1000000:0, `timestamp`eventType`event`comment1, [TIMESTAMP,STRING,BLOB,STRING]) as inputTable;");
             EventSchema scheme = new EventSchema("MarketData", new List<string> { "timestamp", "comment1" }, new List<DATA_TYPE> { DATA_TYPE.DT_TIMESTAMP, DATA_TYPE.DT_STRING }, new List<DATA_FORM> { DATA_FORM.DF_SCALAR, DATA_FORM.DF_SCALAR });
             List<EventSchema> eventSchemas = new List<EventSchema>();
             eventSchemas.Add(scheme);
@@ -1243,7 +1244,7 @@ namespace dolphindb_csharp_api_test.cep_test
                 re = ex.Message;
             }
             Console.WriteLine(re);
-            Assert.AreEqual(true, re.Contains("/inputTable/test1/ doesn't exist."));
+            Assert.AreEqual(true, re.Contains("/inputTable/test1 doesn't exist."));
 
         }
 
@@ -1264,7 +1265,7 @@ namespace dolphindb_csharp_api_test.cep_test
                 re = ex.Message;
             }
             Console.WriteLine(re);
-            Assert.AreEqual(true, re.Contains("/inputTable/test1/ doesn't exist."));
+            Assert.AreEqual(true, re.Contains("/inputTable/test1 doesn't exist."));
         }
 
         [TestMethod]

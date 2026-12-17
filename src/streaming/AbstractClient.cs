@@ -206,6 +206,19 @@ namespace dolphindb.streaming
             return String.Format("{0:G}:{1:G}:{2:G}/{3:G}/{4:G}", host, port, alias, tableName, actionName);
         }
 
+        private bool serverPublishesTrueTopicForHA()
+        {
+            int v0 = dbVersion.getSubV(0);
+            int v1 = dbVersion.getSubV(1);
+            int v2 = dbVersion.getSubV(2);
+
+            if (v0 == 2)
+                return v1 > 0 || (v1 == 0 && v2 >= 18);
+            if (v0 == 3)
+                return v1 > 0 || (v1 == 0 && v2 >= 5);
+            return v0 > 3;
+        }
+
         protected BlockingCollection<List<IMessage>> subscribeInternal(string host, int port, string tableName, string actionName, MessageHandler handler, long offset, bool reconnect, IVector filter)
         {
             return subscribeInternal(host, port, tableName, actionName, handler, offset, reconnect, filter, null, "", "", true, false);
@@ -293,16 +306,22 @@ namespace dolphindb.streaming
                             BasicStringVector HASiteStrings = (BasicStringVector)((BasicAnyVector)re).getEntity(1);
                             int HASiteNum = HASiteStrings.rows();
                             sites = new Site[HASiteNum];
+                            bool serverPublishesTrueTopic = serverPublishesTrueTopicForHA();
+                            if (serverPublishesTrueTopic)
+                                HATopicToTrueTopic_[topic] = topic;
                             for (int i = 0; i < HASiteNum; ++i)
                             {
                                 String HASite = HASiteStrings.get(i).getString();
                                 String[] HASiteHostAndPort = HASite.Split(':');
                                 String HASiteHost = HASiteHostAndPort[0];
                                 int HASitePort = int.Parse(HASiteHostAndPort[1]);
-                                String HASiteAlias = HASiteHostAndPort[2];
                                 sites[i] = new Site(HASiteHost, HASitePort);
-                                String HATopic = getTopic(HASiteHost, HASitePort, HASiteAlias, tableName, actionName);
-                                HATopicToTrueTopic_[HATopic] = topic;
+                                if (!serverPublishesTrueTopic)
+                                {
+                                    String HASiteAlias = HASiteHostAndPort[2];
+                                    String HATopic = getTopic(HASiteHost, HASitePort, HASiteAlias, tableName, actionName);
+                                    HATopicToTrueTopic_[HATopic] = topic;
+                                }
                             }
                         }
                         else

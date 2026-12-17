@@ -890,6 +890,7 @@ namespace dolphindb_csharp_api_test.route_test
             pool.shutdown();
             conn.close();
         }
+
         [TestMethod]
         public void Test_PartitionedTableAppender_allDataType_array_null()
         {

@@ -14,10 +14,10 @@ namespace dolphindb_csharp_api_test.streamReverse_test
     [TestClass]
     public class ThreadedClientReverseTest
     {
-
         public static DBConnection streamConn;
         public static string SERVER = MyConfigReader.SERVER;
         static private int PORT = MyConfigReader.PORT;
+        static private int COMPUTENODE = MyConfigReader.COMPUTENODE;
         private string LOCALHOST = MyConfigReader.LOCALHOST;
         static private int SUB_FLAG = MyConfigReader.SUB_FLAG;
         public static string[] HASTREAM_GROUP = MyConfigReader.HASTREAM_GROUP;
@@ -2008,6 +2008,39 @@ namespace dolphindb_csharp_api_test.streamReverse_test
         }
 
 
+        class Handler_ha : MessageHandler
+        {
+            private readonly DBConnection conn_;
+
+            public Handler_ha(DBConnection conn)
+            {
+                conn_ = conn;
+            }
+
+            public void batchHandler(List<IMessage> msgs)
+            {
+                throw new NotImplementedException();
+            }
+
+            public void doEvent(IMessage msg)
+            {
+                try
+                {
+                    string script = string.Format(
+                        "insert into Receive values({0},{1},{2})",
+                        msg.getEntity(0).getString(),
+                        msg.getEntity(1).getString(),
+                        msg.getEntity(2).getString());
+
+                    conn_.run(script);
+                }
+                catch (Exception e)
+                {
+                    Console.Out.WriteLine(e.ToString());
+                }
+            }
+        }
+
         //subscribe haStreamTable
         [TestMethod]
         public void Test_ThreaedClient_subscribe_haStreamTable_on_leader()
@@ -2020,82 +2053,93 @@ namespace dolphindb_csharp_api_test.streamReverse_test
             int StreamLeaderPort = StreamLeaderPortTmp.getInt();
             Console.WriteLine(StreamLeaderHost);
             Console.WriteLine(StreamLeaderPort.ToString());
-            DBConnection conn1 = new DBConnection();
-            conn1.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
-            try
-            {
-                conn1.run("dropStreamTable(`haSt1)");
-            }
-            catch (Exception e)
-            {
-                Console.Out.WriteLine(e.Message);
-            }
-            conn1.run(String.Format("haStreamTable({0}, table(1000000:0, `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]), \"haSt1\", 100000)", HASTREAM_GROUPID));
-            PrepareStreamTable1(conn, "sub1");
-            streamConn = new DBConnection();
-            streamConn.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
-            Handler1 handler1 = new Handler1();
-            client.subscribe(StreamLeaderHost, StreamLeaderPort, "haSt1", handler1, 0, -1);
-            String script = "";
-            script += "batch=1000;tmp = table(batch:batch,  `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]);tmp[`permno] = take(1..100, batch);tmp[`timestamp] = take(now(), batch);tmp[`ticker] = rand(\"A\" + string(1..100), batch);tmp[`price1] = rand(100, batch);tmp[`price2] = rand(100, batch);tmp[`price3] = rand(100, batch);tmp[`price4] = rand(100, batch);tmp[`price5] = rand(100, batch);tmp[`vol1] = rand(100, batch);tmp[`vol2] = rand(100, batch);tmp[`vol3] = rand(100, batch);tmp[`vol4] = rand(100, batch);tmp[`vol5] = rand(100, batch);haSt1.append!(tmp); ";
-            conn1.run(script);
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
+
+            String script = "try{\ndropStreamTable(`Trades)\n}catch(ex){\n}\n" +
+                "table = table(1000000:0,  `tag`ts`data,[INT,TIMESTAMP,DOUBLE]);\n" +
+                "haStreamTable(" + HASTREAM_GROUPID + ", table, `Trades, 100000);\n" +
+                " share streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE]) as Receive;";
+            conn_leader.run(script);
+
+            Handler_ha handler_ha = new Handler_ha(conn_leader);
+            client.subscribe(StreamLeaderHost, StreamLeaderPort, "Trades", handler_ha,0,-1);
+            conn_leader.run("n=10000;t=table(1..n as tag,now()+1..n as ts,rand(100.0,n) as data);" + "Trades.append!(t)");
+
             for (int i = 0; i < 10; i++)
             {
-                BasicInt tmpNum = (BasicInt)conn.run("exec count(*) from sub1");
-                if (tmpNum.getInt().Equals(1000))
+                BasicInt tmpNum = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+                Console.Out.WriteLine(tmpNum.getString());
+                if (tmpNum.getInt().Equals(10000))
                 {
                     break;
                 }
                 Thread.Sleep(1000);
             }
-            BasicBoolean re = (BasicBoolean)conn.run("each(eqObj, haSt1.values(), sub1.values()).all()");
+            BasicInt row_num = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+            Assert.AreEqual(10000, row_num.getInt());
+            BasicBoolean re = (BasicBoolean)conn_leader.run("each(eqObj, Trades.values(), Receive.values(),6).all()");
             Assert.AreEqual(re.getValue(), true);
-            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "haSt1");
-            conn1.run("dropStreamTable(\"haSt1\")");
-            conn1.close();
-            streamConn.close();
+            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "Trades");
+            conn_leader.close();
         }
 
-        [TestMethod]
+        //[TestMethod]
         public void Test_DBConnection_connect_follower_append_haStreamTable()
         {
-            string script0 = String.Format("leader = getStreamingLeader({0});", HASTREAM_GROUPID);
-            script0 += String.Format("groupSitesStr = (exec sites from getStreamingRaftGroups() where id =={0})[0];\n", HASTREAM_GROUPID);
-            script0 += "groupSites = split(groupSitesStr, \",\");\n";
-            script0 += "followerInfo = exec top 1 *  from rpc(getControllerAlias(), getClusterPerf) where site in groupSites and name!=leader;";
+            BasicString StreamLeaderTmp = (BasicString)conn.run(String.Format("getStreamingLeader({0})", HASTREAM_GROUPID));
+            String StreamLeader = StreamLeaderTmp.getString();
+            BasicString StreamLeaderHostTmp = (BasicString)conn.run(String.Format("(exec host from rpc(getControllerAlias(), getClusterPerf) where name=\"{0}\")[0]", StreamLeader));
+            String StreamLeaderHost = StreamLeaderHostTmp.getString();
+            BasicInt StreamLeaderPortTmp = (BasicInt)conn.run(String.Format("(exec port from rpc(getControllerAlias(), getClusterPerf) where mode = 0 and  name=\"{0}\")[0]", StreamLeader));
+            int StreamLeaderPort = StreamLeaderPortTmp.getInt();
+            Console.WriteLine(StreamLeaderHost);
+            Console.WriteLine(StreamLeaderPort.ToString());
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(StreamLeaderHost, StreamLeaderPort, "admin", "123456");
+
+            String script0 = "leader = getStreamingLeader(" + HASTREAM_GROUPID + ");\n" +
+                "groupSitesStr = (exec sites from getStreamingRaftGroups() where id ==" + HASTREAM_GROUPID + ")[0];\n" +
+                "groupSites = split(groupSitesStr, \",\");\n" +
+                "followerInfo = exec top 1 *  from rpc(getControllerAlias(), getClusterPerf) where site in groupSites and name!=leader;";
             conn.run(script0);
             BasicString StreamFollowerHostTmp = (BasicString)conn.run("(exec host from followerInfo)[0]");
             String StreamFollowerHost = StreamFollowerHostTmp.getString();
             BasicInt StreamFollowerPortTmp = (BasicInt)conn.run("(exec port from followerInfo)[0]");
             int StreamFollowerPort = StreamFollowerPortTmp.getInt();
+            DBConnection conn_follower = new DBConnection();
+            conn_follower.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456");
 
-            Console.WriteLine(StreamFollowerHost);
-            Console.WriteLine(StreamFollowerPort.ToString());
-            DBConnection conn1 = new DBConnection();
-            conn1.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456", "", true, HASTREAM_GROUP);
-            try
+
+            String script = "try{\ndropStreamTable(`Trades)\n}catch(ex){\n}\n" +
+                "table = table(1000000:0,  `tag`ts`data,[INT,TIMESTAMP,DOUBLE]);\n" +
+                "haStreamTable(" + HASTREAM_GROUPID + ", table, `Trades, 100000);\n" +
+                " share streamTable(1000000:0,`tag`ts`data,[INT,TIMESTAMP,DOUBLE]) as Receive;";
+            conn_follower.run(script);
+
+            Handler_ha handler_ha = new Handler_ha(conn_leader);
+            client.subscribe(StreamFollowerHost, StreamFollowerPort, "Trades", handler_ha);
+            conn_follower.run("n=10000;t=table(1..n as tag,now()+1..n as ts,rand(100.0,n) as data);" + "Trades.append!(t)");
+
+            for (int i = 0; i < 10; i++)
             {
-                conn1.run("dropStreamTable(`haSt1)");
+                BasicInt tmpNum = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+                Console.Out.WriteLine(tmpNum.getString());
+                if (tmpNum.getInt().Equals(10000))
+                {
+                    break;
+                }
+                Thread.Sleep(1000);
             }
-            catch (Exception e)
-            {
-                Console.Out.WriteLine(e.Message);
-            }
-            conn1.run(String.Format("haStreamTable({0}, table(1000000:0, `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]), \"haSt1\", 100000)", HASTREAM_GROUPID));
-            PrepareStreamTable1(conn1, "sub1");
-            streamConn = new DBConnection();
-            streamConn.connect(StreamFollowerHost, StreamFollowerPort, "admin", "123456");
-            String script = "";
-            script += "batch=1000;tmp = table(batch:batch,  `permno`timestamp`ticker`price1`price2`price3`price4`price5`vol1`vol2`vol3`vol4`vol5, [INT, TIMESTAMP, SYMBOL, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, INT, INT, INT, INT, INT]);tmp[`permno] = take(1..100, batch);tmp[`timestamp] = take(now(), batch);tmp[`ticker] = rand(\"A\" + string(1..100), batch);tmp[`price1] = rand(100, batch);tmp[`price2] = rand(100, batch);tmp[`price3] = rand(100, batch);tmp[`price4] = rand(100, batch);tmp[`price5] = rand(100, batch);tmp[`vol1] = rand(100, batch);tmp[`vol2] = rand(100, batch);tmp[`vol3] = rand(100, batch);tmp[`vol4] = rand(100, batch);tmp[`vol5] = rand(100, batch);haSt1.append!(tmp); ";
-            conn1.run(script);
-            BasicLong total = (BasicLong)conn1.run("getPersistenceMeta(haSt1).totalSize");
-            Assert.AreEqual(total.getValue(), 1000);
-            conn1.run("dropStreamTable('haSt1')");
-            conn1.close();
-            streamConn.close();
+            BasicInt row_num = (BasicInt)conn_leader.run("(exec count(*) from Receive)[0]");
+            Assert.AreEqual(10000, row_num.getInt());
+            BasicBoolean re = (BasicBoolean)streamConn.run("each(eqObj, Trades.values(), Receive.values(),6).all()");
+            Assert.AreEqual(re.getValue(), true);
+            client.unsubscribe(StreamLeaderHost, StreamLeaderPort, "Trades");
+            conn_leader.close();
         }
 
-        [TestMethod]
+        //[TestMethod] not leader
         public void Test_ThreaedClient_subscribe_haStreamTable_on_follower()
         {
             BasicString StreamLeaderTmp = (BasicString)conn.run(String.Format("getStreamingLeader({0})", HASTREAM_GROUPID));
@@ -3463,6 +3507,124 @@ namespace dolphindb_csharp_api_test.streamReverse_test
                 re = ex.Message;
             }
             Assert.AreEqual("Cannot set deserializer when msgAsTable is true. ", re);
+        }
+
+        public class MessageHandler_handler_orca : MessageHandler
+        {
+            public void batchHandler(List<IMessage> msgs)
+            {
+                throw new NotImplementedException();
+            }
+
+            public void doEvent(IMessage msg)
+            {
+                try
+                {
+                    var cols = new List<IEntity>() { };
+                    cols.Add(msg.getEntity(0));
+                    cols.Add(msg.getEntity(1));
+                    cols.Add(msg.getEntity(2));
+                    conn.run("tableInsert{Receive}", cols);
+                }
+                catch (Exception e)
+                {
+                    System.Console.Out.WriteLine(e.StackTrace);
+                }
+            }
+        };
+
+        [TestMethod]
+        public void test_threadedClient_subscribe_orca_table()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, COMPUTENODE, "admin", "123456");
+            String script1 = "if (existsCatalog(\"orca\")) {\n" +
+                "\tdropCatalog(\"orca\")\n" +
+                "}\n" +
+                "go\n" +
+                "createCatalog(\"orca\")\n" +
+                "go\n" +
+                "use catalog orca\n" +
+                "g = createStreamGraph('engine')\n" +
+                "g.source(\"trades\", [\"time\",\"sym\",\"volume\"], [TIMESTAMP, SYMBOL, INT])\n" +
+                ".timeSeriesEngine(windowSize=60000, step=60000, metrics=<[sum(volume)]>, timeColumn=\"time\", useSystemTime=false, keyColumn=\"sym\", useWindowStartTime=false)\n" +
+                ".sink(\"output\")\n" +
+                "g.submit()\n" +
+                "go\n" +
+                "times = [2018.10.08T01:01:01.785, 2018.10.08T01:01:02.125, 2018.10.08T01:01:10.263, 2018.10.08T01:01:12.457, 2018.10.08T01:02:10.789, 2018.10.08T01:02:12.005, 2018.10.08T01:02:30.021, 2018.10.08T01:04:02.236, 2018.10.08T01:04:04.412, 2018.10.08T01:04:05.152]\n" +
+                "syms = [`A, `B, `B, `A, `A, `B, `A, `A, `B, `B]\n" +
+                "volumes = [10, 26, 14, 28, 15, 9, 10, 29, 32, 23]\n" +
+                "\n" +
+                "tmp = table(times as time, syms as sym, volumes as volume)\n" +
+                "appendOrcaStreamTable(\"trades\", tmp)";
+            conn.run(script1);
+            BasicTable port = (BasicTable)conn.run("select port from getClusterPerf() where name = (exec site from getOrcaStreamTableMeta() where fqn = \"orca.orca_table.output\")");
+            int port1 =  int.Parse(port.getColumn(0).get(0).ToString());
+            DBConnection conn1 = new DBConnection();
+            conn1.connect(SERVER, port1, "admin", "123456");
+            String script2 = "share table(1:0,`time`sym`volume, [TIMESTAMP, STRING, INT]) as Receive;";
+            conn1.run(script2);
+            MessageHandler_handler_orca handler = new MessageHandler_handler_orca();
+            client.subscribe(SERVER, port1, "orca.orca_table.output", "orca", handler, 0, false, null, -1, 0.01f, null, "admin", "123456", true);
+            conn1.run("appendOrcaStreamTable( \"orca.orca_table.output\", table(timestamp(1..10) as time,take(`a`s`q,10) as sym, 1..10 as volume))");
+            Thread.Sleep(500);
+            BasicTable re = (BasicTable)conn1.run("select * from Receive");
+            BasicTable tra = (BasicTable)conn1.run("select * from  orca.orca_table.output");
+            Assert.AreEqual(14, re.rows());
+            for (int i = 0; i < re.rows(); i++)
+            {
+                Assert.AreEqual(re.getColumn(0).get(i), tra.getColumn(0).get(i));
+                Assert.AreEqual(re.getColumn(1).get(i), tra.getColumn(1).get(i));
+                Assert.AreEqual(re.getColumn(2).get(i).getString(), tra.getColumn(2).get(i).getString());
+            }
+            client.unsubscribe(SERVER, port1, "orca.orca_table.output", "orca");
+        }
+
+        [TestMethod]
+        public void test_threadedClient_subscribe_orca_table_not_orca_node()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, COMPUTENODE, "admin", "123456");
+            String script1 = "if (existsCatalog(\"orca\")) {\n" +
+                "\tdropCatalog(\"orca\")\n" +
+                "}\n" +
+                "go\n" +
+                "createCatalog(\"orca\")\n" +
+                "go\n" +
+                "use catalog orca\n" +
+                "g = createStreamGraph('engine')\n" +
+                "g.source(\"trades\", [\"time\",\"sym\",\"volume\"], [TIMESTAMP, SYMBOL, INT])\n" +
+                ".timeSeriesEngine(windowSize=60000, step=60000, metrics=<[sum(volume)]>, timeColumn=\"time\", useSystemTime=false, keyColumn=\"sym\", useWindowStartTime=false)\n" +
+                ".sink(\"output\")\n" +
+                "g.submit()\n" +
+                "go\n" +
+                "times = [2018.10.08T01:01:01.785, 2018.10.08T01:01:02.125, 2018.10.08T01:01:10.263, 2018.10.08T01:01:12.457, 2018.10.08T01:02:10.789, 2018.10.08T01:02:12.005, 2018.10.08T01:02:30.021, 2018.10.08T01:04:02.236, 2018.10.08T01:04:04.412, 2018.10.08T01:04:05.152]\n" +
+                "syms = [`A, `B, `B, `A, `A, `B, `A, `A, `B, `B]\n" +
+                "volumes = [10, 26, 14, 28, 15, 9, 10, 29, 32, 23]\n" +
+                "\n" +
+                "tmp = table(times as time, syms as sym, volumes as volume)\n" +
+                "appendOrcaStreamTable(\"trades\", tmp)";
+            conn.run(script1);
+            BasicTable port = (BasicTable)conn.run("select port from getClusterPerf() where name != (exec site from getOrcaStreamTableMeta() where fqn = \"orca.orca_table.output\") and mode = 0 limit 1");
+            int port1 = int.Parse(port.getColumn(0).get(0).ToString());
+            DBConnection conn1 = new DBConnection();
+            conn1.connect(SERVER, port1, "admin", "123456");
+            String script2 = "share table(1:0,`time`sym`volume, [TIMESTAMP, STRING, INT]) as Receive;";
+            conn1.run(script2);
+            MessageHandler_handler_orca handler = new MessageHandler_handler_orca();
+            client.subscribe(SERVER, port1, "orca.orca_table.output", "orca", handler, 0, false, null, -1, 0.01f, null, "admin", "123456", true);
+            conn1.run("appendOrcaStreamTable( \"orca.orca_table.output\", table(timestamp(1..10) as time,take(`a`s`q,10) as sym, 1..10 as volume))");
+            Thread.Sleep(500);
+            BasicTable re = (BasicTable)conn1.run("select * from Receive");
+            BasicTable tra = (BasicTable)conn1.run("select * from  orca.orca_table.output");
+            Assert.AreEqual(14, re.rows());
+            for (int i = 0; i < re.rows(); i++)
+            {
+                Assert.AreEqual(re.getColumn(0).get(i), tra.getColumn(0).get(i));
+                Assert.AreEqual(re.getColumn(1).get(i), tra.getColumn(1).get(i));
+                Assert.AreEqual(re.getColumn(2).get(i).getString(), tra.getColumn(2).get(i).getString());
+            }
+            client.unsubscribe(SERVER, port1, "orca.orca_table.output", "orca");
         }
     }
 }

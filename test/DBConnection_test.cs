@@ -3666,7 +3666,7 @@ a";
         {
             DBConnection db = new DBConnection();
             db.connect(SERVER, PORT, "admin", "123456");
-            DBConnection conn = new DBConnection(false, false, false, true, false, ParserType.Python);
+            DBConnection conn = new DBConnection(false, false, false, false, false, ParserType.Python);
             conn.connect(SERVER, PORT, "admin", "123456");
             BasicString version = (BasicString)db.run("version()");
             if (version.getString().Contains("3.00"))
@@ -4320,5 +4320,115 @@ a";
             Assert.AreEqual("[ddfdff, , ffff]", re1.getString());
         }
 
+        [TestMethod]
+        public void Test_tableInsert_haMvccTable_leader()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, PORT, USER, PASSWORD);
+            BasicIntVector port1 = (BasicIntVector)conn.run("exec port from rpc(getControllerAlias(), getClusterPerf) where name=getHaMvccLeader(3);\n");
+            int leader_port = int.Parse(port1.get(0).getString());
+
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(SERVER, leader_port, USER, PASSWORD);
+            string script2 = "try{dropHaMvccTable(\"HaMvccTable1\")}catch(ex){};\n go;\n haMvccTable(1:0, table(array(INT) as intv,array(SYMBOL) as symbolv),\"HaMvccTable1\",3)";
+            conn_leader.run(script2);
+
+            string sql = "table(1..100 as intv,take(`qq`ee`rr,100) as symbolv)";
+            BasicTable data = (BasicTable)conn.run(sql);
+            List<IEntity> args = new List<IEntity>() { data };
+            conn_leader.run("tableInsert{loadHaMvccTable('HaMvccTable1')}", args);
+            IEntity re1 = conn_leader.run("each(eqObj, (select * from loadHaMvccTable('HaMvccTable1')).values(), table(1..100 as intv,take(`qq`ee`rr,100) as symbolv).values()).all()");
+            Assert.AreEqual("true", re1.getString());
+
+            conn_leader.close();
+            conn.close();
+        }
+
+        [TestMethod]
+        public void Test_tableInsert_haMvccTable_follower()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, PORT, USER, PASSWORD);
+            BasicIntVector port1 = (BasicIntVector)conn.run("exec port from rpc(getControllerAlias(), getClusterPerf) where name=getHaMvccLeader(3);\n");
+            int leader_port = int.Parse(port1.get(0).getString());
+            BasicIntVector port2 = (BasicIntVector)conn.run("exec port from rpc(getControllerAlias(), getClusterPerf) where name in (exec sites[0] from getHaMvccRaftGroups() where id==3).split(\",\") and name!=getHaMvccLeader(3) limit 1;\n");
+            int follower_port = int.Parse(port2.get(0).getString());
+
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(SERVER, leader_port, USER, PASSWORD, null, true);
+
+            DBConnection conn_follower = new DBConnection();
+            conn_follower.connect(SERVER, follower_port, USER, PASSWORD, null, true);
+
+            string script2 = "try{dropHaMvccTable(\"HaMvccTable1\")}catch(ex){};\n go;\n haMvccTable(1:0, table(array(INT) as intv,array(SYMBOL) as symbolv),\"HaMvccTable1\",3)";
+            conn_leader.run(script2);
+            System.Threading.Thread.Sleep(1000);
+
+            string sql = "table(1..100 as intv,take(`qq`ee`rr,100) as symbolv)";
+            BasicTable data = (BasicTable)conn.run(sql);
+            List<IEntity> args = new List<IEntity>() { data };
+            conn_follower.run("tableInsert{loadHaMvccTable('HaMvccTable1')}", args);
+            IEntity re1 = conn_follower.run("each(eqObj, (select * from loadHaMvccTable('HaMvccTable1')).values(), table(1..100 as intv,take(`qq`ee`rr,100) as symbolv).values()).all()");
+            Assert.AreEqual("true", re1.getString());
+
+            conn_leader.close();
+            conn_follower.close();
+            conn.close();
+        }
+
+        [TestMethod]
+        public void Test_tableInsert_haStreamTable_leader()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, PORT, USER, PASSWORD);
+            BasicIntVector port1 = (BasicIntVector)conn.run("exec port from rpc(getControllerAlias(), getClusterPerf) where name=getStreamingLeader(11);\n");
+            int leader_port = int.Parse(port1.get(0).getString());
+
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(SERVER, leader_port, USER, PASSWORD);
+            string script2 = "try{dropStreamTable(\"haStreamTable1\")}catch(ex){};\n go;\n haStreamTable(11, table(array(INT) as intv,array(SYMBOL) as symbolv),\"haStreamTable1\",100000)";
+            conn_leader.run(script2);
+
+            string sql = "table(1..100 as intv,take(`qq`ee`rr,100) as symbolv)";
+            BasicTable data = (BasicTable)conn.run(sql);
+            List<IEntity> args = new List<IEntity>() { data };
+            conn_leader.run("tableInsert{'haStreamTable1'}", args);
+            IEntity re1 = conn_leader.run("each(eqObj, (select * from haStreamTable1).values(), table(1..100 as intv,take(`qq`ee`rr,100) as symbolv).values()).all()");
+            Assert.AreEqual("true", re1.getString());
+            conn_leader.close();
+            conn.close();
+        }
+
+        [TestMethod]
+        public void Test_tableInsert_haStreamTable_follower()
+        {
+            DBConnection conn = new DBConnection();
+            conn.connect(SERVER, PORT, USER, PASSWORD);
+            BasicIntVector port1 = (BasicIntVector)conn.run("exec port from rpc(getControllerAlias(), getClusterPerf) where name=getStreamingLeader(11);\n");
+            int leader_port = int.Parse(port1.get(0).getString());
+            BasicIntVector port2 = (BasicIntVector)conn.run("tmp1=(exec sites[0] from getStreamingRaftGroups() where raftGroupName==\"11\").split(\",\");\n" +
+                    "tmp2=each(x->split(x, \":\")[2],tmp1);\n" +
+                    "exec port from rpc(getControllerAlias(), getClusterPerf) where name in tmp2  and name!=getStreamingLeader(11) limit 1;\n");
+            int follower_port = int.Parse(port2.get(0).getString());
+
+            DBConnection conn_leader = new DBConnection();
+            conn_leader.connect(SERVER, leader_port, USER, PASSWORD, null, true);
+
+            DBConnection conn_follower = new DBConnection();
+            conn_follower.connect(SERVER, follower_port, USER, PASSWORD, null, true);
+
+            string script2 = "try{dropStreamTable(\"haStreamTable1\")}catch(ex){};\n go;\n haStreamTable(11, table(array(INT) as intv,array(SYMBOL) as symbolv),\"haStreamTable1\",100000)";
+            conn_leader.run(script2);
+
+            string sql = "table(1..100 as intv,take(`qq`ee`rr,100) as symbolv)";
+            BasicTable data = (BasicTable)conn.run(sql);
+            List<IEntity> args = new List<IEntity>() { data };
+            conn_follower.run("tableInsert{'haStreamTable1'}", args);
+            IEntity re1 = conn_follower.run("each(eqObj, (select * from haStreamTable1).values(), table(1..100 as intv,take(`qq`ee`rr,100) as symbolv).values()).all()");
+            Assert.AreEqual("true", re1.getString());
+            conn_leader.close();
+            conn_follower.close();
+            conn.close();
+        }
     }
 }
